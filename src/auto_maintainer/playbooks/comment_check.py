@@ -152,10 +152,9 @@ class CommentCheckPlaybook(Playbook):
             return PlaybookResult(result={"skipped": "no open comment to check"})
 
         info = await ctx.forge.get_repo(pr.repo)
+        base_ref = pr.base_ref or info.default_branch
         workdir = Path(
-            await ctx.workspace.prepare(
-                pr.repo, pr.number, pr.head_sha, info.default_branch
-            )
+            await ctx.workspace.prepare(pr.repo, pr.number, pr.head_sha, base_ref)
         )
         checked = dict(known)
         found: list[CommentCheck] = []
@@ -233,7 +232,7 @@ class CommentCheckPlaybook(Playbook):
                             file_diff,
                             changed_since,
                             workdir,
-                            info.default_branch,
+                            base_ref,
                             pr,
                             profile,
                         ),

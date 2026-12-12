@@ -34,6 +34,7 @@ from ..domain.ci_notify import (
     is_flaky_or_retry_merge_alert,
     is_held_fork_stalled_alert,
 )
+from ..domain.clock import utc_now
 from ..domain.events import Event, EventKind
 from ..domain.feishu_prefs import (
     FEISHU_SELF_IMPROVE_GROUPS_KEY,
@@ -50,8 +51,8 @@ from ..domain.feishu_prefs import (
 from ..domain.ports import Store
 from ..domain.records import JobStatus
 from ..domain.secrets import redact_secrets
-from ..domain.snapshot import PrState
-from .base import Playbook, PlaybookContext, PlaybookResult
+from ..domain.snapshot import PrSnapshot, PrState
+from .base import Playbook, PlaybookContext, PlaybookResult, in_scope
 from .dispatch_plan import load_digest_config, resolve_feishu_group_target
 
 log = logging.getLogger(__name__)
@@ -111,6 +112,302 @@ async def _send_group_card(
     except Exception:
         log.warning("Feishu group notification to %s failed", cid, exc_info=True)
         return False
+
+
+def _is_loopback_url(url: str) -> bool:
+    low = (url or "").strip().lower()
+    return "://127.0.0.1" in low or "://localhost" in low or "://[::1]" in low
+
+
+async def _send_webhook_card(
+    ctx: PlaybookContext, card: dict[str, Any], dedupe_key: str
+) -> bool:
+    """Send an interactive card to the configured group webhook, deduplicated by key."""
+    if ctx.feishu is None:
+        return False
+    st = await ctx.feishu.status()
+    if not st.get("webhook_configured"):
+        return False
+    if dedupe_key and await ctx.store.get_state(dedupe_key):
+        return False
+    try:
+        sent = bool(await ctx.feishu.send_card(card))
+    except Exception:
+        log.warning(
+            "Feishu webhook notification (%s) failed", dedupe_key, exc_info=True
+        )
+        return False
+    if sent and dedupe_key:
+        await ctx.store.set_state(dedupe_key, {"sent_at": utc_now().isoformat()})
+    return sent
+
+
+def _github_pr_url(repo: str, number: int) -> str:
+    return f"https://github.com/{repo}/pull/{number}"
+
+
+def build_pr_opened_webhook_card(
+    snap: PrSnapshot, base_url: str = ""
+) -> dict[str, Any]:
+    """Concise Feishu group card announced when a new in-scope PR opens."""
+    gh_url = _github_pr_url(snap.repo, snap.number)
+    dash_url = (
+        feishu_pr_url(base_url, snap.repo, snap.number)
+        if base_url and not _is_loopback_url(base_url)
+        else ""
+    )
+    file_cnt = len(snap.files)
+    lines = [
+        f"**标题：** {snap.title}",
+        f"**作者：** `@{snap.author}` · **目标分支：** `{snap.base_ref}` · **变更：** `+{snap.additions} / -{snap.deletions}`（{file_cnt} 文件）",
+    ]
+    return build_proactive_card(
+        title=f"🆕 新 PR · {snap.repo}#{snap.number}",
+        markdown="\n".join(lines),
+        template="blue",
+        link_url=gh_url,
+        link_label="查看 GitHub PR",
+        secondary_url=dash_url,
+        secondary_label="打开控制台" if dash_url else "",
+    )
+
+
+def _rec_style(recommendation: str) -> tuple[str, str]:
+    low = (recommendation or "").strip().lower()
+    if "ready" in low or "通过" in low:
+        return "✅", "green"
+    if "block" in low or "阻断" in low:
+        return "🛑", "red"
+    if "change" in low or "修改" in low:
+        return "📝", "orange"
+    return "🔍", "blue"
+
+
+async def build_review_done_webhook_card(
+    ctx: PlaybookContext,
+    repo: str,
+    number: int,
+    snap: PrSnapshot | None,
+    playbook: str,
+    base_url: str = "",
+    *,
+    action_record: Any | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Build a Feishu group card with review verdict, findings, quality and priority scores."""
+    latest = action_record
+    if latest is None:
+        actions = await ctx.store.list_actions(
+            repo=repo,
+            number=number,
+            kinds=[str(ActionKind.REVIEW_POST), str(ActionKind.REVIEW_UPDATE)],
+            limit=5,
+        )
+        latest = actions[0] if actions else None
+    payload = dict(latest.action.payload or {}) if latest is not None else {}
+    res = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+    if payload.get("kind") == "followup":
+        playbook = "followup"
+    recommendation = str(
+        payload.get("recommendation") or res.get("recommendation") or "已评审"
+    ).strip()
+    head_sha = (
+        (latest.action.head_sha if latest is not None else None)
+        or (snap.head_sha if snap is not None else "")
+        or ""
+    )
+
+    # Quality score: prefer review-time accurate score, fall back to stored quality / quick_quality
+    q_score: int | float | None = None
+    q_reason = ""
+    q_obj = res.get("quality") if isinstance(res, dict) else None
+    if isinstance(q_obj, dict) and q_obj.get("score") is not None:
+        q_score = q_obj.get("score")
+        reasons = q_obj.get("reasons") if isinstance(q_obj.get("reasons"), dict) else {}
+        q_reason = str(reasons.get("zh") or q_obj.get("reason") or "").strip()
+    else:
+        for key in (f"quality:{repo}#{number}", f"quick_quality:{repo}#{number}"):
+            raw = await ctx.store.get_state(key)
+            if isinstance(raw, dict) and raw.get("score") is not None:
+                q_score = raw.get("score")
+                reasons = (
+                    raw.get("reasons") if isinstance(raw.get("reasons"), dict) else {}
+                )
+                q_reason = str(reasons.get("zh") or raw.get("reason") or "").strip()
+                break
+
+    # Priority evaluation
+    ev = await ctx.store.get_evaluation(repo, number)
+    tier = (ev.tier_override or ev.tier) if ev is not None else None
+    p_total = ev.total if ev is not None else None
+
+    # Follow-up prior finding statuses (resolved / partial / open)
+    raw_statuses = res.get("statuses") if isinstance(res.get("statuses"), list) else []
+    status_lines: list[str] = []
+    status_counts = {"resolved": 0, "partial": 0, "open": 0}
+    for st in raw_statuses:
+        if not isinstance(st, dict):
+            continue
+        code = str(st.get("status") or "").strip().lower()
+        if code in status_counts:
+            status_counts[code] += 1
+        sid = str(st.get("id") or "").strip()
+        stitle = str(st.get("title") or "").strip()
+        note = " ".join(str(st.get("note") or "").split())
+        if len(note) > 120:
+            note = note[:117].rstrip() + "…"
+        fixed_in = str(st.get("fixed_in") or "").strip()
+        badge = {
+            "resolved": "✅ 已修复",
+            "partial": "🟡 部分修复",
+            "open": "❌ 仍未解决",
+        }.get(code, code or "状态")
+        suffix = f"（`{fixed_in[:7]}`）" if (code == "resolved" and fixed_in) else ""
+        head = f"- **{sid}** {badge}{suffix}" + (f"：{stitle}" if stitle else "")
+        if note:
+            head += f" — {note}"
+        status_lines.append(head)
+
+    # Findings breakdown: Round 1 uses `findings`, Round 2+ follow-up uses `new_findings`
+    raw_findings = res.get("findings")
+    if not isinstance(raw_findings, list) or not raw_findings:
+        alt = res.get("new_findings")
+        raw_findings = alt if isinstance(alt, list) else []
+    sev_order = {"critical": 0, "major": 1, "minor": 2, "nit": 3}
+    sorted_findings = sorted(
+        [f for f in raw_findings if isinstance(f, dict)],
+        key=lambda f: sev_order.get(str(f.get("severity") or "").strip().lower(), 9),
+    )
+    counts: dict[str, int] = {}
+    finding_blocks: list[str] = []
+    max_detail_chars = 6000
+    used_chars = 0
+    for idx, f in enumerate(sorted_findings, 1):
+        sev = str(f.get("severity") or "").strip().lower()
+        if sev:
+            counts[sev] = counts.get(sev, 0) + 1
+        fid = str(f.get("id") or f"F{idx}").strip()
+        cat = str(f.get("category") or "").strip()
+        ftitle = str(f.get("title") or f.get("summary") or "").strip()
+        fpath = str(f.get("path") or "").strip()
+        fstart = f.get("start_line")
+        fline = f.get("line")
+        loc = ""
+        if fpath:
+            if fstart and fline and str(fstart) != str(fline):
+                loc = f"`{fpath}:{fstart}-{fline}`"
+            elif fline:
+                loc = f"`{fpath}:{fline}`"
+            else:
+                loc = f"`{fpath}`"
+        fbody = " ".join(str(f.get("body") or "").split())
+        if len(fbody) > 220:
+            fbody = fbody[:217].rstrip() + "…"
+        tag = f"{sev}/{cat}" if (sev and cat) else (sev or cat or "info")
+        entry_lines = [
+            f"**{fid} [{tag}] {ftitle}**" if ftitle else f"**{fid} [{tag}]**"
+        ]
+        if loc:
+            entry_lines.append(f"位置：{loc}")
+        if fbody:
+            entry_lines.append(fbody)
+        block = "\n".join(entry_lines)
+        if used_chars + len(block) <= max_detail_chars:
+            finding_blocks.append(block)
+            used_chars += len(block)
+
+    sev_parts = [
+        f"{k} {counts[k]}"
+        for k in ("critical", "major", "minor", "nit")
+        if counts.get(k)
+    ]
+    if playbook == "followup" and raw_statuses:
+        st_parts = [
+            f"已修复 {status_counts['resolved']}" if status_counts["resolved"] else "",
+            f"部分修复 {status_counts['partial']}" if status_counts["partial"] else "",
+            f"仍未解决 {status_counts['open']}" if status_counts["open"] else "",
+        ]
+        st_summary = " / ".join(p for p in st_parts if p)
+        new_summary = f"新增：{' · '.join(sev_parts)}" if sev_parts else "无新增问题"
+        sev_text = f"{st_summary}；{new_summary}" if st_summary else new_summary
+    else:
+        sev_text = " · ".join(sev_parts) if sev_parts else "无问题"
+
+    score_parts: list[str] = []
+    if q_score is not None:
+        score_parts.append(f"质量 **{int(round(float(q_score)))}/100**")
+    if tier or p_total is not None:
+        if tier and p_total is not None:
+            score_parts.append(f"优先级 **{tier}（{p_total:.1f}）**")
+        elif tier:
+            score_parts.append(f"优先级 **{tier}**")
+        else:
+            score_parts.append(f"优先级 **{p_total:.1f}**")
+    score_line = " · ".join(score_parts) if score_parts else "暂无评分"
+
+    summary = str(res.get("summary") or "").strip() or q_reason
+    if len(summary) > 360:
+        summary = summary[:357].rstrip() + "…"
+
+    pr_title = snap.title if snap is not None else ""
+    pr_author = snap.author if snap is not None else ""
+    base_ref = snap.base_ref if snap is not None else ""
+    kind_label = "更新复审" if playbook == "followup" else "评审"
+    icon, template = _rec_style(recommendation)
+
+    lines: list[str] = []
+    if pr_title:
+        lines.append(f"**标题：** {pr_title}")
+    meta_parts: list[str] = []
+    if pr_author:
+        meta_parts.append(f"**作者：** `@{pr_author}`")
+    if base_ref:
+        meta_parts.append(f"**分支：** `{base_ref}`")
+    if head_sha:
+        meta_parts.append(f"**提交：** `{head_sha[:7]}`")
+    if meta_parts:
+        lines.append(" · ".join(meta_parts))
+    lines.append(f"**结论：** **{recommendation}** · **问题：** {sev_text}")
+    lines.append(f"**评分：** {score_line}")
+    if summary:
+        lines.append(f"**摘要：** {summary}")
+    if status_lines:
+        lines.append("**上轮问题复核：**\n" + "\n".join(status_lines[:15]))
+    if finding_blocks:
+        omitted = len(sorted_findings) - len(finding_blocks)
+        list_title = "新增问题" if playbook == "followup" else "全部问题"
+        header = f"**{list_title}（共 {len(sorted_findings)} 项" + (
+            f"，以下展示前 {len(finding_blocks)} 项）：**" if omitted > 0 else "）：**"
+        )
+        lines.append(header + "\n\n" + "\n\n".join(finding_blocks))
+
+    ext = latest.external_ref if latest is not None else None
+    if isinstance(ext, dict):
+        gh_url = str(ext.get("url") or "").strip()
+    elif isinstance(ext, str):
+        gh_url = ext.strip()
+    else:
+        gh_url = ""
+    gh_url = gh_url or _github_pr_url(repo, number)
+    pr_url = _github_pr_url(repo, number)
+    dash_url = (
+        feishu_pr_url(base_url, repo, number)
+        if base_url and not _is_loopback_url(base_url)
+        else ""
+    )
+    secondary_url = dash_url or (pr_url if gh_url != pr_url else "")
+    secondary_label = (
+        "打开控制台" if dash_url else ("查看 PR 主页" if secondary_url else "")
+    )
+    card = build_proactive_card(
+        title=f"{icon} {kind_label}完成 · {repo}#{number} · {recommendation}",
+        markdown="\n".join(lines),
+        template=template,
+        link_url=gh_url,
+        link_label="查看 GitHub 完整评审",
+        secondary_url=secondary_url,
+        secondary_label=secondary_label,
+    )
+    return card, head_sha
 
 
 def _to_int(val: Any) -> int | None:
@@ -317,6 +614,8 @@ class FeishuProactiveNotify(Playbook):
 
     name = "feishu_notify"
     triggers: ClassVar = (
+        EventKind.PR_OPENED,
+        EventKind.PR_UPDATED,
         EventKind.JOB_FINISHED,
         EventKind.ACTION_EXECUTED,
         EventKind.ACTION_FAILED,
@@ -328,12 +627,22 @@ class FeishuProactiveNotify(Playbook):
 
     def accepts(self, event: Event, profile: Any | None) -> bool:
         del profile
+        if event.kind == EventKind.PR_OPENED:
+            return event.repo is not None and event.number is not None
+        if event.kind == EventKind.PR_UPDATED:
+            return (
+                event.repo is not None
+                and event.number is not None
+                and bool(event.payload.get("draft_changed"))
+            )
         if event.kind == EventKind.JOB_FINISHED:
             pb = str(event.payload.get("playbook") or "")
             return pb in _REVIEW_WORK_PLAYBOOKS or pb == "self_improve"
         if event.kind == EventKind.ACTION_EXECUTED:
             kind = str(event.payload.get("kind") or "")
             return kind in (
+                str(ActionKind.REVIEW_POST),
+                str(ActionKind.REVIEW_UPDATE),
                 str(ActionKind.CODE_PR),
                 str(ActionKind.CODE_MERGE),
                 str(ActionKind.SERVICE_DEPLOY),
@@ -354,6 +663,8 @@ class FeishuProactiveNotify(Playbook):
             return PlaybookResult(result={"skipped": "feishu disabled"})
         base_url = str(getattr(ctx.service, "base_url", "") or "").rstrip("/")
 
+        if event.kind in (EventKind.PR_OPENED, EventKind.PR_UPDATED):
+            return await self._on_pr_opened(ctx, event, base_url)
         if event.kind == EventKind.JOB_FINISHED:
             return await self._on_job_finished(ctx, event, base_url)
         if event.kind == EventKind.ACTION_EXECUTED:
@@ -365,6 +676,51 @@ class FeishuProactiveNotify(Playbook):
         if event.kind == EventKind.SCOPE_NEEDED:
             return await self._on_scope_needed(ctx, event, base_url)
         return PlaybookResult(result={"skipped": "unhandled"})
+
+    async def _on_pr_opened(
+        self, ctx: PlaybookContext, event: Event, base_url: str
+    ) -> PlaybookResult:
+        if not event.repo or event.number is None:
+            return PlaybookResult(result={"skipped": "missing repo or number"})
+        profile = await ctx.profiles.active(event.repo)
+        if profile is None:
+            return PlaybookResult(result={"skipped": "no active profile"})
+        snap = await ctx.store.get_snapshot(event.repo, event.number)
+        if snap is None or snap.state != PrState.OPEN or not in_scope(snap, profile):
+            return PlaybookResult(result={"skipped": "out of scope"})
+        card = build_pr_opened_webhook_card(snap, base_url)
+        sent = await _send_webhook_card(
+            ctx, card, f"feishu-webhook:pr_opened:{event.repo}#{event.number}"
+        )
+        return PlaybookResult(result={"webhook_sent": sent})
+
+    async def _send_review_webhook(
+        self,
+        ctx: PlaybookContext,
+        repo: str,
+        number: int,
+        snap: PrSnapshot | None,
+        playbook: str,
+        base_url: str,
+        *,
+        action_record: Any | None = None,
+    ) -> bool:
+        profile = await ctx.profiles.active(repo)
+        if profile is None or snap is None or not in_scope(snap, profile):
+            return False
+        card, head_sha = await build_review_done_webhook_card(
+            ctx,
+            repo,
+            number,
+            snap,
+            playbook,
+            base_url,
+            action_record=action_record,
+        )
+        dedupe = (
+            f"feishu-webhook:review_done:{repo}#{number}:{(head_sha or 'latest')[:12]}"
+        )
+        return await _send_webhook_card(ctx, card, dedupe)
 
     async def _on_job_finished(
         self, ctx: PlaybookContext, event: Event, base_url: str
@@ -464,6 +820,7 @@ class FeishuProactiveNotify(Playbook):
         recipients = list(requesters)
         pr_title = ""
         pr_author = ""
+        snap = None
         if job.repo and job.number is not None:
             for a in await ctx.store.list_assignees(job.repo, job.number):
                 if a.login not in recipients:
@@ -472,8 +829,41 @@ class FeishuProactiveNotify(Playbook):
             if snap is not None:
                 pr_title = snap.title
                 pr_author = snap.author
+
+        webhook_sent = False
+        if ok and pb in ("review", "followup") and job.repo and job.number is not None:
+            # When review.post is `auto`, ACTION_EXECUTED sends the detailed card once
+            # GitHub returns the exact `#pullrequestreview-...` link; only fall back here
+            # if the action is shadowed/proposed (not pending/executed).
+            job_actions = await ctx.store.list_actions(
+                repo=job.repo,
+                number=job.number,
+                kinds=[str(ActionKind.REVIEW_POST), str(ActionKind.REVIEW_UPDATE)],
+                job_ids=[job.id],
+                limit=1,
+            )
+            latest_act = job_actions[0] if job_actions else None
+            if latest_act is not None and latest_act.status in (
+                ActionStatus.SHADOWED,
+                ActionStatus.PROPOSED,
+            ):
+                webhook_sent = await self._send_review_webhook(
+                    ctx,
+                    job.repo,
+                    job.number,
+                    snap,
+                    pb,
+                    base_url,
+                    action_record=latest_act,
+                )
+
         if not recipients:
-            return PlaybookResult(result={"skipped": "no recipients"})
+            return PlaybookResult(
+                result={
+                    "skipped": "no recipients" if not webhook_sent else None,
+                    "webhook_sent": webhook_sent,
+                }
+            )
 
         author_oid = ""
         if pr_author:
@@ -592,6 +982,35 @@ class FeishuProactiveNotify(Playbook):
             if s.startswith("http"):
                 pr_url = s
             ref_label = s
+
+        if kind in (str(ActionKind.REVIEW_POST), str(ActionKind.REVIEW_UPDATE)):
+            repo_r = (rec.action.repo if rec is not None else None) or event.repo or ""
+            num_r = (
+                rec.action.number
+                if (rec is not None and rec.action.number is not None)
+                else event.number
+            )
+            if not repo_r or num_r is None:
+                return PlaybookResult(result={"skipped": "missing repo or number"})
+            snap_r = await ctx.store.get_snapshot(repo_r, num_r)
+            pb_r = (
+                "followup"
+                if (
+                    rec is not None
+                    and (rec.action.payload or {}).get("kind") == "followup"
+                )
+                else "review"
+            )
+            sent_wh = await self._send_review_webhook(
+                ctx,
+                repo_r,
+                num_r,
+                snap_r,
+                pb_r,
+                base_url,
+                action_record=rec,
+            )
+            return PlaybookResult(result={"webhook_sent": sent_wh})
 
         if kind == str(ActionKind.CODE_PR):
             recipients: list[str] = []

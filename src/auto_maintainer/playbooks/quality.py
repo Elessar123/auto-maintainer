@@ -461,13 +461,10 @@ async def score_quickly(
     """Have an agent score ``pr`` from its diff at its head, and keep the score."""
     ctx.trusted_input = await ctx.author_is_team(pr)
     info = await ctx.forge.get_repo(pr.repo)
-    workdir = await ctx.workspace.prepare(
-        pr.repo, pr.number, pr.head_sha, info.default_branch
-    )
+    base_ref = pr.base_ref or info.default_branch
+    workdir = await ctx.workspace.prepare(pr.repo, pr.number, pr.head_sha, base_ref)
     try:
-        diff = await ctx.workspace.diff(
-            workdir, f"origin/{info.default_branch}", pr.head_sha
-        )
+        diff = await ctx.workspace.diff(workdir, f"origin/{base_ref}", pr.head_sha)
         lessons = await ctx.knowledge.review_lessons(pr.repo, profile)
         checklist = await quick_checklist(ctx, profile, workdir)
         prompt = "\n\n".join(
@@ -612,9 +609,8 @@ class QualityPlaybook(Playbook):
         head = review.action.head_sha or pr.head_sha
         ctx.trusted_input = await ctx.author_is_team(pr)
         info = await ctx.forge.get_repo(pr.repo)
-        workdir = await ctx.workspace.prepare(
-            pr.repo, pr.number, head, info.default_branch
-        )
+        base_ref = pr.base_ref or info.default_branch
+        workdir = await ctx.workspace.prepare(pr.repo, pr.number, head, base_ref)
         try:
             lessons = await ctx.knowledge.review_lessons(pr.repo, profile)
             prompt = "\n\n".join(
@@ -631,7 +627,7 @@ class QualityPlaybook(Playbook):
                         40_000,
                     ),
                     pr_block(pr)
-                    + f"\n\nThe change: `git diff origin/{info.default_branch}...HEAD`.",
+                    + f"\n\nThe change: `git diff origin/{base_ref}...HEAD`.",
                     schema_hint(QualityVerdict.model_json_schema()),
                 ]
                 if part

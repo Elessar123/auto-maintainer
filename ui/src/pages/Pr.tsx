@@ -83,6 +83,7 @@ export default function PrPage({ me }: { me: Me }) {
   const review = useAct((full: boolean = false) => api.post<ReviewStart>(`${base}/review`, { agent: agentOpts.current || null, full }), [...keys, ["proposals"]]);
   const arm = useAct(() => api.post(`${base}/merge`), keys);
   const disarm = useAct(() => api.del(`${base}/merge`), keys);
+  const sendFeishu = useAct(() => api.post<{ sent: boolean; kind: string; title: string }>(`${base}/feishu-card`), []);
   const d = detail.data;
   const mergeNow = useQuery({
     queryKey: ["pr", full, number, "merge-now"],
@@ -120,7 +121,7 @@ export default function PrPage({ me }: { me: Me }) {
         : `Open on ${forgeName}`;
   // The PR's compiled docs (preferring a built preview over a build status/log page).
   const docsLink = docsCheckLink(pr.checks, lang);
-  const mutationError = review.error || arm.error || disarm.error;
+  const mutationError = review.error || arm.error || disarm.error || sendFeishu.error;
   // Reviewed before: the button follows up on what changed; its menu also offers a
   // full review of the whole PR again.
   const followsUp = !!d.review_state.reviewed_sha && !d.own_review;
@@ -298,6 +299,24 @@ export default function PrPage({ me }: { me: Me }) {
               <Icon name="external" size={14} />
               <span className="hide-narrow">{openOnForge}</span>
             </a>
+            <button
+              type="button"
+              disabled={sendFeishu.isPending}
+              title={t("Push this PR's detailed review card to the Feishu group")}
+              onClick={() =>
+                sendFeishu.mutate(undefined, {
+                  onSuccess: (res) =>
+                    toast({
+                      title: res.sent ? t("Sent to Feishu group") : t("Feishu webhook not configured"),
+                      body: res.title || undefined,
+                      icon: res.sent ? "check" : "alert",
+                    }),
+                })
+              }
+            >
+              <Icon name="send" size={14} />
+              <span className="hide-narrow">{sendFeishu.isPending ? t("Sending…") : t("Send to Feishu")}</span>
+            </button>
             {docsLink && (
               <a
                 className={`button${docsLink.kind === "build" && docsLink.state === "failed" ? " ghost" : ""}`}

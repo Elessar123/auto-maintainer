@@ -236,14 +236,11 @@ class ReviewPlaybook(Playbook):
         )
         if machine.wait is not None:
             return machine.wait
-        workdir = await ctx.prepare_workdir(
-            pr.repo, pr.number, pr.head_sha, info.default_branch
-        )
+        base_ref = pr.base_ref or info.default_branch
+        workdir = await ctx.prepare_workdir(pr.repo, pr.number, pr.head_sha, base_ref)
         try:
             diff = without_generated(
-                await ctx.workspace.diff(
-                    workdir, f"origin/{info.default_branch}", pr.head_sha
-                )
+                await ctx.workspace.diff(workdir, f"origin/{base_ref}", pr.head_sha)
             )
             own_format = skill_owns_format(profile, workdir)
             if answer is None:
@@ -254,7 +251,7 @@ class ReviewPlaybook(Playbook):
                             ctx,
                             pr,
                             profile,
-                            info.default_branch,
+                            base_ref,
                             workdir,
                             machine,
                         ),

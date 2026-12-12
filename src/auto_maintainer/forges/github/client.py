@@ -32,7 +32,7 @@ import httpx
 
 from .auth import API_URL, API_VERSION, USER_AGENT, TokenProvider
 
-_RETRY_STATUSES = {500, 502, 503, 504}
+_RETRY_STATUSES = {499, 500, 502, 503, 504}
 
 
 def _error_details(body: Any) -> str:

@@ -207,9 +207,8 @@ class Followup(Playbook):
         )
         if machine.wait is not None:
             return machine.wait
-        workdir = await ctx.prepare_workdir(
-            pr.repo, pr.number, pr.head_sha, info.default_branch
-        )
+        base_ref = pr.base_ref or info.default_branch
+        workdir = await ctx.prepare_workdir(pr.repo, pr.number, pr.head_sha, base_ref)
         try:
             if answer is None:
                 answer = await ctx.ask(
@@ -219,7 +218,7 @@ class Followup(Playbook):
                             ctx,
                             pr,
                             profile,
-                            info.default_branch,
+                            base_ref,
                             workdir,
                             machine,
                             previous_sha,

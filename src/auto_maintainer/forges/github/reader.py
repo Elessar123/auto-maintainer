@@ -81,7 +81,7 @@ from ...domain.snapshot import (
 )
 from .client import GitHubClient, GitHubError, GraphQLError, RateLimited
 
-PR_BATCH = 10
+PR_BATCH = 3
 LIGHT_PAGE = 50
 
 _FILE = "path additions deletions changeType"
@@ -661,7 +661,7 @@ class GitHubReader:
         approval = await self._client.get(
             f"/repos/{repo}/actions/permissions/fork-pr-contributor-approval",
             repo=repo,
-            allow=(403, 404),
+            allow=(403, 404, 422),
         )
         methods = _merge_methods(data)
         if methods is not None and rule_methods is not None:

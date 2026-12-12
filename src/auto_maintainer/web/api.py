@@ -2421,6 +2421,58 @@ def build_router() -> APIRouter:
         events = await service.poller.poll_pr(repo, number)
         return {"changes": [str(e.kind) for e in events]}
 
+    @r.post("/prs/{repo:path}/{number:int}/feishu-card")
+    async def send_pr_feishu_card(
+        request: Request,
+        repo: str,
+        number: int,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Send this PR's detailed review card (or summary card if unreviewed) to the Feishu group webhook."""
+        from types import SimpleNamespace
+
+        from ..playbooks.feishu_notify import (
+            build_pr_opened_webhook_card,
+            build_review_done_webhook_card,
+        )
+
+        service = service_of(request)
+        repo = _repo(repo)
+        await require_view(service, user, repo)
+        feishu = service.a.feishu
+        if feishu is None or not (await feishu.status()).get("webhook_configured"):
+            raise HTTPException(
+                400,
+                "Feishu webhook is not configured (set FEISHU_WEBHOOK_URL in Settings → Feishu)",
+            )
+        snap = await service.store.get_snapshot(repo, number)
+        if snap is None:
+            snap = await service.a.forge.get_pr(repo, number)
+        if snap is None:
+            raise HTTPException(404, f"{repo}#{number} not found")
+        review_actions = await service.store.list_actions(
+            repo=repo,
+            number=number,
+            kinds=[str(ActionKind.REVIEW_POST), str(ActionKind.REVIEW_UPDATE)],
+            limit=1,
+        )
+        if review_actions:
+            latest_payload = dict(review_actions[0].action.payload or {})
+            pb = "followup" if latest_payload.get("kind") == "followup" else "review"
+            ctx = SimpleNamespace(store=service.store, feishu=feishu)
+            card, _ = await build_review_done_webhook_card(
+                ctx, repo, number, snap, pb, service.settings.base_url
+            )
+            kind = pb
+        else:
+            card = build_pr_opened_webhook_card(snap, service.settings.base_url)
+            kind = "pr"
+        sent = bool(await feishu.send_card(card))
+        title = str(
+            ((card.get("header") or {}).get("title") or {}).get("content") or ""
+        )
+        return {"sent": sent, "kind": kind, "title": title}
+
     @r.post("/evaluations")
     async def request_evaluations(
         request: Request, body: EvaluationsBody, user: User = Depends(current_user)
