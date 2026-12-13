@@ -201,6 +201,7 @@ async def related_prs_for(
                 profile.comments.legacy_markers,
                 profile.scope.include_drafts,
                 own_actions=own,
+                include_self_prs=profile.scope.include_self_prs,
             ).state
         )
 
@@ -329,6 +330,7 @@ def build_router() -> APIRouter:
                     profile.comments.legacy_markers,
                     profile.scope.include_drafts,
                     own_actions=own,
+                    include_self_prs=profile.scope.include_self_prs,
                 ).state
                 if profile
                 else ReviewState.NEW_REVIEW
@@ -772,6 +774,7 @@ def build_router() -> APIRouter:
                         profile.comments.legacy_markers,
                         profile.scope.include_drafts,
                         own_actions=await service.posted_as_people(repo),
+                        include_self_prs=profile.scope.include_self_prs,
                     ).state
                     recomputed = recompute(
                         ev,

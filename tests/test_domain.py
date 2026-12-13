@@ -182,6 +182,24 @@ class TestReviewState:
         pr = make_pr(reviews=[_review(ReviewEventState.DISMISSED, "a" * 40, body="")])
         assert classify_review_state(pr, {BOT}).state == ReviewState.NEW_REVIEW
 
+    def test_include_self_prs_lifecycle(self) -> None:
+        plain = IssueComment(id=1, author=BOT, body="opening notes", created_at=T0)
+        pr = make_pr(author=BOT, sha="a" * 40, comments=[plain])
+        assert classify_review_state(pr, {BOT}).state == ReviewState.SELF_PR
+        assert (
+            classify_review_state(pr, {BOT}, include_self_prs=True).state
+            == ReviewState.NEW_REVIEW
+        )
+        ours = _review(ReviewEventState.COMMENTED, "a" * 40, minutes=1)
+        reviewed = pr.model_copy(update={"reviews": [ours]})
+        assert (
+            classify_review_state(reviewed, {BOT}, include_self_prs=True).state
+            == ReviewState.UP_TO_DATE
+        )
+        updated = reviewed.model_copy(update={"head_sha": "b" * 40})
+        cls = classify_review_state(updated, {BOT}, include_self_prs=True)
+        assert cls.state == ReviewState.FOLLOWUP_REVIEW and cls.reviewed_sha == "a" * 40
+
 
 def test_render_review_puts_diff_findings_inline() -> None:
     profile = RepoProfile(repo="acme/widget")

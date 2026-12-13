@@ -69,7 +69,7 @@ class OnboardAnswer(BaseModel):
     rationale: str = ""
 
 
-SCHEMA_OUTLINE = """Profile keys you may set: extends (packs: {packs}), scope {{min_pr, base_branches, include_drafts, ignore_authors}},
+SCHEMA_OUTLINE = """Profile keys you may set: extends (packs: {packs}), scope {{min_pr, base_branches, include_drafts, include_self_prs, ignore_authors}},
 people {{codeowners, team, review_identities}}, contribution {{commit_convention: none|conventional, title_rule {{pattern,
 max_description, lowercase_start, ascii_only, no_trailing_period}}, signoff, template_sections, license_header {{pattern, paths}}}},
 checks [{{id, type: builtin|command|agent, name, run, prompt, blocking, settings}}], review {{skill (builtin:pr-review: the

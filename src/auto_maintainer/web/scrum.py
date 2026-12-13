@@ -642,6 +642,7 @@ async def _build_focus_prs(
                 profile.comments.legacy_markers,
                 profile.scope.include_drafts,
                 own_actions=own,
+                include_self_prs=profile.scope.include_self_prs,
             ).state
             if (pr is not None and profile and pr.state == PrState.OPEN)
             else ReviewState.NEW_REVIEW

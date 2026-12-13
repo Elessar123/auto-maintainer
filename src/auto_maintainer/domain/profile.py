@@ -54,6 +54,8 @@ class Scope(_Section):
     base_branches: list[str] = Field(default_factory=list)
     """Glob patterns; empty means every base branch."""
     include_drafts: bool = False
+    include_self_prs: bool = False
+    """Review PRs authored by the service's own review identities (posts COMMENT reviews)."""
     backfill_reviews: bool = False
     """Review PRs that were open before the repository was added; off by default to bound cost."""
     ignore_authors: list[str] = Field(

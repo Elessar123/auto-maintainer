@@ -345,6 +345,7 @@ class PlaybookContext:
             profile.comments.legacy_markers,
             profile.scope.include_drafts,
             own_actions=self.own_reviews,
+            include_self_prs=profile.scope.include_self_prs,
         )
 
     def route(self, kind: TaskKind) -> Route:

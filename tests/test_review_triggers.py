@@ -478,3 +478,44 @@ async def test_a_followup_review_supersedes_older_head_pending_review_drafts(
         assert old is not None and old.state == ProposalState.SUPERSEDED
     finally:
         await h.close()
+
+
+async def test_events_mode_reviews_self_pr_when_include_self_prs_enabled(
+    tmp_path: Path,
+) -> None:
+    """With ``scope.include_self_prs: true``, PRs authored by the service identity
+    receive automatic COMMENT reviews and follow-ups without re-trigger loops."""
+    h = await Harness.create(
+        tmp_path,
+        layer={
+            "extends": ["dco"],
+            "scope": {"include_self_prs": True},
+            "review": {"trigger": "events"},
+            "policy": {"review.post": {"level": "auto"}},
+        },
+    )
+    try:
+        _answers(h)
+        bot_login = next(iter(h.service.info.identities))
+        h.forge.put_pr(_pr(42, "a" * 40, author=bot_login))
+        await h.poll()
+        assert len(_kinds(h, "review")) == 1
+        posted = h.forge.writes_of("create_review")
+        assert len(posted) == 1
+        assert posted[0]["event"] == "COMMENT"
+
+        # Re-polling at the same head does not loop.
+        await h.poll()
+        assert len(_kinds(h, "review")) == 1
+        assert len(h.forge.writes_of("create_review")) == 1
+
+        # Pushing a new commit triggers an automatic follow-up review after settle delay.
+        pr = await h.forge.get_pr(REPO, 42)
+        h.forge.put_pr(pr.model_copy(update={"head_sha": "b" * 40}))
+        await h.poll()
+        h.clock.advance(seconds=601)
+        await h.settle()
+        assert len(_kinds(h, "followup")) == 1
+        assert len(h.forge.writes_of("create_review")) == 2
+    finally:
+        await h.close()

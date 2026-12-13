@@ -161,6 +161,7 @@ class Followup(Playbook):
             profile.comments.legacy_markers,
             profile.scope.include_drafts or manual,
             own_actions=ctx.own_reviews,
+            include_self_prs=profile.scope.include_self_prs,
         )
         previous_sha = cls.reviewed_sha
         state = cls.state

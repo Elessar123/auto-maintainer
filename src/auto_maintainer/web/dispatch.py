@@ -179,6 +179,7 @@ async def _gather_dispatch_state(
                 profile.comments.legacy_markers,
                 profile.scope.include_drafts,
                 own_actions=own,
+                include_self_prs=profile.scope.include_self_prs,
             ).state
             if profile
             else ReviewState.NEW_REVIEW

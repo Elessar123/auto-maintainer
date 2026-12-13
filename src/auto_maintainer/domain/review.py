@@ -60,6 +60,7 @@ def classify_review_state(
     legacy_markers: list[str] | None = None,
     include_drafts: bool = False,
     own_actions: frozenset[str] = frozenset(),
+    include_self_prs: bool = False,
 ) -> ReviewClassification:
     """Classify where ``pr`` stands relative to the service's own reviews.
 
@@ -76,7 +77,7 @@ def classify_review_state(
     if pr.is_draft and not include_drafts:
         return ReviewClassification(state=ReviewState.DRAFT)
     ids = {i.lower() for i in identities}
-    if pr.author.lower() in ids:
+    if pr.author.lower() in ids and not include_self_prs:
         return ReviewClassification(state=ReviewState.SELF_PR)
 
     events: list[tuple[datetime, str, str | None, int | None, int | None]] = []

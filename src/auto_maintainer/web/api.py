@@ -547,6 +547,7 @@ async def pr_rows(service: Service, name: str) -> list[dict[str, Any]]:
             profile.comments.legacy_markers,
             profile.scope.include_drafts,
             own_actions=own,
+            include_self_prs=profile.scope.include_self_prs,
         )
         ev = evaluations.get(pr.number)
         assignees = on_pr.get((name, pr.number), [])
@@ -2612,6 +2613,7 @@ def build_router() -> APIRouter:
             | set(profile.people.review_identities if profile else []),
             profile.comments.legacy_markers if profile else [],
             own_actions=await service.posted_as_people(repo),
+            include_self_prs=profile.scope.include_self_prs if profile else False,
         )
         scored = (await access_of(service, user, repo)).can(Grant.SEE_SCORES)
         ev = await service.store.get_evaluation(repo, number)
@@ -3447,6 +3449,7 @@ def build_router() -> APIRouter:
             service.info.identities,
             profile.comments.legacy_markers,
             own_actions=await service.posted_as_people(repo),
+            include_self_prs=profile.scope.include_self_prs,
         ).state
         after = recompute(
             before.model_copy(update=update),
@@ -5140,6 +5143,7 @@ async def _request_review(
         profile.comments.legacy_markers,
         include_drafts=True,
         own_actions=await service.posted_as_people(repo),
+        include_self_prs=profile.scope.include_self_prs,
     ).state
     own = await may_review_own(service, user.login, repo, number, state)
     if state == "UP_TO_DATE" and not own and not full:

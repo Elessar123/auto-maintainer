@@ -170,6 +170,7 @@ class ReviewPlaybook(Playbook):
             profile.comments.legacy_markers,
             profile.scope.include_drafts or manual,
             own_actions=ctx.own_reviews,
+            include_self_prs=profile.scope.include_self_prs,
         ).state
         if (
             request is not None

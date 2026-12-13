@@ -278,6 +278,7 @@ class DispatchPlanPlaybook(Playbook):
                 profile.comments.legacy_markers,
                 profile.scope.include_drafts,
                 own_actions=ctx.own_reviews,
+                include_self_prs=profile.scope.include_self_prs,
             ).state
             if rstate in NEEDS_REVIEW_STATES:
                 needs_review_nums.add(pr.number)
@@ -530,6 +531,7 @@ class DispatchDigestTick(Playbook):
                 profile.comments.legacy_markers,
                 profile.scope.include_drafts,
                 own_actions=ctx.own_reviews,
+                include_self_prs=profile.scope.include_self_prs,
             ).state
             if rstate in NEEDS_REVIEW_STATES:
                 needs_review_nums.add(pr.number)
