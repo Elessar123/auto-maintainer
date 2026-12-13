@@ -114,17 +114,26 @@ def review_request(event: Event) -> ReviewRequest | None:
     return None
 
 
+def _entered_scope_update(event: Event) -> bool:
+    """Whether ``PR_UPDATED`` marks a PR ready for review or retargets its base branch."""
+    if event.kind != EventKind.PR_UPDATED:
+        return False
+    if event.payload.get("base_changed"):
+        return True
+    if "ready_for_review" in event.payload:
+        return bool(event.payload["ready_for_review"])
+    return bool(event.payload.get("draft_changed"))
+
+
 def starts_review(event: Event, profile: RepoProfile | None) -> bool:
     """Whether ``event`` should start a review or follow-up job at all."""
     if event.number is None:
         return False
     if review_request(event) is not None:
         return True
-    return (
-        event.kind in AUTO_EVENTS
-        and profile is not None
-        and profile.review.trigger == "events"
-    )
+    if profile is None or profile.review.trigger != "events":
+        return False
+    return event.kind in AUTO_EVENTS or _entered_scope_update(event)
 
 
 def review_key(name: str, event: Event) -> str:
@@ -133,7 +142,10 @@ def review_key(name: str, event: Event) -> str:
     base = f"{name}:{event.repo}#{event.number}"
     if request is not None and request.manual:
         return f"{base}:req:{event.id}"
-    return f"{base}@{(event.sha or '-')[:12]}"
+    sha = (event.sha or "-")[:12]
+    if _entered_scope_update(event):
+        return f"{base}@{sha}:ready"
+    return f"{base}@{sha}"
 
 
 def automatic(event: Event) -> bool:
@@ -147,22 +159,28 @@ def automatic(event: Event) -> bool:
 def replaced(event: Event, head_sha: str) -> bool:
     """Whether a newer push replaced the commit a push-started job was for."""
     return (
-        event.kind in (EventKind.PR_OPENED, EventKind.PR_SYNCHRONIZED)
+        event.kind
+        in (EventKind.PR_OPENED, EventKind.PR_SYNCHRONIZED, EventKind.PR_UPDATED)
         and bool(event.sha)
         and not same_commit(event.sha, head_sha)
     )
 
 
-def settle_delay(event: Event, since: datetime, now: datetime) -> int | None:
+def settle_delay(
+    event: Event,
+    since: datetime,
+    now: datetime,
+    seconds: int = SETTLE_SECONDS,
+) -> int | None:
     """Seconds an automatic review started by a push still waits for pushes to
-    settle (``SETTLE_SECONDS``, counted from ``since``, when its job was made), or
+    settle (``seconds``, counted from ``since``, when its job was made), or
     ``None`` when it may begin. A newly opened PR is reviewed at once."""
     if event.kind != EventKind.PR_SYNCHRONIZED:
         return None
-    if review_request(event) is not None:
+    if review_request(event) is not None or seconds <= 0:
         return None
     waited = (now - since).total_seconds()
-    return math.ceil(SETTLE_SECONDS - waited) if waited < SETTLE_SECONDS else None
+    return math.ceil(seconds - waited) if waited < seconds else None
 
 
 async def recorded_review(store: Store, repo: str, number: int) -> ActionRecord | None:

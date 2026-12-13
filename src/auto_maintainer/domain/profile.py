@@ -194,6 +194,9 @@ class Review(_Section):
     """What starts a review. ``manual``: a reviewer selects PRs (dashboard, ``/am review``,
     chat). ``scan``: a periodic scan on ``scan.schedule``. ``events``: as soon as a PR opens
     or gets new commits."""
+    settle_seconds: int = Field(default=600, ge=0, le=3600)
+    """Seconds an automatic push-triggered review (``review.trigger: events``) waits for
+    more pushes to settle before starting; ``0`` starts immediately."""
     scan: ReviewScan = Field(default_factory=ReviewScan)
     comments: CommentChecks = Field(default_factory=CommentChecks)
     """Whether open review comments are addressed by the code: a quick read-only run

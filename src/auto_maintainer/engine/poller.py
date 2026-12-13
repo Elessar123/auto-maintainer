@@ -85,11 +85,20 @@ def diff_snapshots(
                 kind=EventKind.PR_SYNCHRONIZED, payload={"before": old.head_sha}, **base
             )
         )
-    if (new.title, new.body, new.is_draft) != (old.title, old.body, old.is_draft):
+    if (new.title, new.body, new.is_draft, new.base_ref) != (
+        old.title,
+        old.body,
+        old.is_draft,
+        old.base_ref,
+    ):
         events.append(
             Event(
                 kind=EventKind.PR_UPDATED,
-                payload={"draft_changed": new.is_draft != old.is_draft},
+                payload={
+                    "draft_changed": new.is_draft != old.is_draft,
+                    "ready_for_review": old.is_draft and not new.is_draft,
+                    "base_changed": new.base_ref != old.base_ref,
+                },
                 **base,
             )
         )

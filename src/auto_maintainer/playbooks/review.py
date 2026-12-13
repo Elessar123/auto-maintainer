@@ -141,7 +141,12 @@ class ReviewPlaybook(Playbook):
             ctx.agent = request.agent
         manual = request is not None and request.manual
         if not manual:
-            delay = settle_delay(event, ctx.job.created_at, ctx.clock.now())
+            delay = settle_delay(
+                event,
+                ctx.job.created_at,
+                ctx.clock.now(),
+                profile.review.settle_seconds,
+            )
             if delay is not None:
                 return PlaybookResult(
                     result={"waiting": "for more pushes to settle"}, retry_after=delay

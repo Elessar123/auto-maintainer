@@ -519,3 +519,75 @@ async def test_events_mode_reviews_self_pr_when_include_self_prs_enabled(
         assert len(h.forge.writes_of("create_review")) == 2
     finally:
         await h.close()
+
+
+async def test_events_mode_respects_profile_review_settle_seconds(
+    tmp_path: Path,
+) -> None:
+    """``review.settle_seconds`` controls push coalescing delay in events mode."""
+    h = await Harness.create(
+        tmp_path,
+        layer={
+            "extends": ["dco"],
+            "review": {"trigger": "events", "settle_seconds": 60},
+            "policy": {"review.post": {"level": "auto"}},
+        },
+    )
+    try:
+        _answers(h)
+        h.forge.put_pr(_pr(42, "a" * 40))
+        await h.poll()
+        assert len(_kinds(h, "review")) == 1
+
+        pr = await h.forge.get_pr(REPO, 42)
+        h.forge.put_pr(pr.model_copy(update={"head_sha": "b" * 40}))
+        await h.poll()
+        assert len(_kinds(h, "followup")) == 0, "still within 60s settle window"
+
+        h.clock.advance(seconds=61)
+        await h.settle()
+        assert len(_kinds(h, "followup")) == 1
+        assert len(h.forge.writes_of("create_review")) == 2
+    finally:
+        await h.close()
+
+
+async def test_events_mode_reviews_pr_when_draft_becomes_ready_at_same_sha(
+    tmp_path: Path,
+) -> None:
+    """Opening a PR as a draft skips it as out of scope, and marking it ready for
+    review at the same head SHA triggers an immediate automatic review."""
+    h = await Harness.create(
+        tmp_path,
+        layer={
+            "extends": ["dco"],
+            "scope": {"include_drafts": False},
+            "review": {"trigger": "events"},
+            "policy": {"review.post": {"level": "auto"}},
+        },
+    )
+    try:
+        _answers(h)
+        h.forge.put_pr(_pr(42, "a" * 40, is_draft=True))
+        await h.poll()
+        assert len(_kinds(h, "review")) == 0
+        assert not h.forge.writes_of("create_review")
+
+        # Mark ready for review at the exact same head SHA -> reviews immediately.
+        pr = await h.forge.get_pr(REPO, 42)
+        h.forge.put_pr(pr.model_copy(update={"is_draft": False}))
+        await h.poll()
+        assert len(_kinds(h, "review")) == 1
+        assert len(h.forge.writes_of("create_review")) == 1
+
+        # Toggling back to draft and ready again at the same reviewed SHA does not duplicate.
+        pr = await h.forge.get_pr(REPO, 42)
+        h.forge.put_pr(pr.model_copy(update={"is_draft": True}))
+        await h.poll()
+        pr = await h.forge.get_pr(REPO, 42)
+        h.forge.put_pr(pr.model_copy(update={"is_draft": False}))
+        await h.poll()
+        assert len(_kinds(h, "review")) == 1
+        assert len(h.forge.writes_of("create_review")) == 1
+    finally:
+        await h.close()
